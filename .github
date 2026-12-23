@@ -1,0 +1,835 @@
+import numpy as np, soundfile as sf
+from render import L,TS,D,TOTAL,OUT
+SR=44100; rng=np.random.default_rng(2); N=int((TOTAL+1)*SR); mix=np.zeros(N)
+def tt(d): return np.arange(int(d*SR))/SR
+def add(t,x,g=1.0):
+    i=int(t*SR)
+    if i>=N: return
+    x=x[:N-i]; mix[i:i+len(x)]+=x*g
+def env(n,a,r): 
+    e=np.ones(n); na=int(a*SR); nr=int(r*SR)
+    if na: e[:na]=np.linspace(0,1,na)
+    if nr: e[-nr:]=np.linspace(1,0,nr)
+    return e
+def tone(f,d,a=.01,r=.1,harm=(1,)): 
+    t=tt(d); y=sum(h*np.sin(2*np.pi*f*(i+1)*t) for i,h in enumerate(harm)); return y*env(len(t),a,r)
+def pop(f,d=.05,g=1): t=tt(d); return np.sin(2*np.pi*f*t)*np.exp(-t*60)*g
+def whoosh(d=.45):
+    t=tt(d); n=rng.normal(0,1,len(t)); c=np.cumsum(n); i=np.arange(len(t))
+    y=(c-c[np.maximum(i-8,0)])/8-(c-c[np.maximum(i-70,0)])/70; return y*np.sin(np.pi*t/d)**2*.5
+def kick(): t=tt(.25); return np.sin(2*np.pi*(55*t-80*t*t+90*np.exp(-t*30)*.01*t))*np.exp(-t*14)
+def hat(): t=tt(.04); return rng.normal(0,1,len(t))*np.exp(-t*120)
+bpm=96; beat=60/bpm; chords=[(220,261.6,329.6),(174.6,220,261.6),(261.6,329.6,392),(196,246.9,293.7)]
+pent=[440,523.3,587.3,659.3,784,880]
+low_start,low_end=TS[10],TS[14]
+for b in range(0):  # music removed
+    tb=b*beat; low=low_start<=tb<low_end
+    ch=chords[(b//4)%4]
+    if b%4==0:
+        for f in ch:
+            f2=f*(.5 if low else 1); add(tb,tone(f2,beat*4,.6,1.0,(1,.3,.1)),.045)
+        add(tb,tone(ch[0]/2,beat*4,.1,.8,(1,.4)),.06)
+    if not low:
+        if b%2==0: add(tb,kick(),.10)
+        add(tb+beat/2,hat(),.018)
+        f=pent[(b*5+b//3)%6]; add(tb+beat*.5,tone(f,.22,.005,.2,(1,.3)),.025)
+        if b%2==1: add(tb+beat*.75,tone(pent[(b*3)%6]*2,.18,.005,.15),.012)
+# scene sfx
+for l in range(len(L)):
+    t0=TS[l]; text=L[l][0].replace("|"," ")
+    add(max(0,t0-.05),whoosh(),.35 if l else .0)
+    for i in range(len(text.split())): add(t0+.4+i*.2,pop(1700,.04),.05)
+    if l in(0,21):
+        for k in range(4): add(t0+.15+k*.42,tone(990,.16,.01,.06,(1,.2)),.10)
+    if l in(2,13,17):
+        for k in range(2): add(t0+1.1+k*.35,tone(1760,.12,.005,.05),.09)
+    if l==10:
+        t=tt(1.2); y=np.sin(2*np.pi*np.cumsum(330-150*t/1.2)/SR)*np.exp(-t*1.5); add(t0+.3,y,.12)
+    if l in(10,11,12):
+        for k in range(int(D[l]/1.1)):
+            add(t0+.2+k*1.1,tone(62,.18,.01,.12),.22); add(t0+.2+k*1.1+.28,tone(55,.16,.01,.12),.16)
+    if l==14:
+        for k,f in enumerate((523.3,659.3,784,1046.5)): add(t0+.3+k*.16,tone(f,.6,.01,.5,(1,.3)),.07)
+    if l in(15,16):
+        t=tt(1.6); add(t0+.1,np.sin(2*np.pi*np.cumsum(300+500*t/1.6)/SR)*np.sin(np.pi*t/1.6)**2,.05)
+    if l==18:
+        for k in range(21): add(t0+.5+k*1.8/21,pop(800+k*35,.04),.09)
+    if l==13: add(t0+1.9,tone(880,.4,.01,.3),.06)
+mix=np.tanh(mix*1.25)*.85
+sf.write(OUT+'/audio.wav',np.stack([mix,mix],1),SR)
+print('audio',len(mix)/SR)
+
+# oneday-engine (guía corta para Claude)
+- Un video = un JSON en `scripts/` con `scenes[]`: text (usa *acento* y `|` para saltos en el título), env (bed_m, bed_n, kit_m, kit_e, park, park_low), place, time, g0/g1 (glucosa inicial/final; el HUD la muestra), shot (clave definida en `render.shot()`), overlay (inset_pancreas, inset_immune, target1, target2, bar70, bar24, count, end, null), npc (línea de un personaje).
+- Para tomas nuevas: añadir un `elif key==...` en `shot()` de render.py. Evita reescribir módulos; edita solo lo necesario.
+- Verifica con `python render.py preview 3:2.0` antes de disparar el workflow.
+- Reglas del canal: inglés, sin voz ni música, 65-90 s, datos médicos verificados (CDC/NIDDK/ADA/NIH), sin mostrar adultos fumando, sin sustos.
+- Tiempo: ~0.5 s por fotograma por núcleo a 810x1440 (se reescala a 1080x1920).
+
+"""e3: GPU-less (llvmpipe/EGL) soft-voxel renderer. Boxes with bevel, sun shadow map, point lights,
+textured quads (emissive screens), then OpenCV post: DOF, bloom, grade, vignette, grain."""
+import numpy as np, moderngl, cv2, math
+
+# ---------- math ----------
+def persp(fovy, asp, n, f):
+    t = 1/math.tan(math.radians(fovy)/2)
+    M = np.zeros((4,4), 'f4'); M[0,0]=t/asp; M[1,1]=t; M[2,2]=(f+n)/(n-f); M[2,3]=2*f*n/(n-f); M[3,2]=-1
+    return M
+def ortho(r, n, f):
+    M = np.eye(4,dtype='f4'); M[0,0]=1/r; M[1,1]=1/r; M[2,2]=-2/(f-n); M[2,3]=-(f+n)/(f-n); return M
+def lookat(eye, tgt, up=(0,1,0)):
+    eye=np.array(eye,'f4'); f=np.array(tgt,'f4')-eye; f/=np.linalg.norm(f)
+    s=np.cross(f,np.array(up,'f4')); s/=np.linalg.norm(s); u=np.cross(s,f)
+    M=np.eye(4,dtype='f4'); M[0,:3]=s; M[1,:3]=u; M[2,:3]=-f
+    M[:3,3]=-M[:3,:3]@eye; return M
+def rx(a): c,s=math.cos(a),math.sin(a); return np.array([[1,0,0],[0,c,-s],[0,s,c]],'f4')
+def ry(a): c,s=math.cos(a),math.sin(a); return np.array([[c,0,s],[0,1,0],[-s,0,c]],'f4')
+def rz(a): c,s=math.cos(a),math.sin(a); return np.array([[c,-s,0],[s,c,0],[0,0,1]],'f4')
+def rot(x=0,y=0,z=0): return ry(y)@rx(x)@rz(z)
+def mat(R=None,t=(0,0,0)):
+    M=np.eye(4,dtype='f4');
+    if R is not None: M[:3,:3]=R
+    M[:3,3]=t; return M
+def ease(x): x=min(1,max(0,x)); return x*x*(3-2*x)
+def lerp(a,b,t): return a+(b-a)*t
+
+# ---------- geometry ----------
+_P=[];_N=[];_L=[]
+for ax in range(3):
+    for sg in (-1,1):
+        n=np.zeros(3);n[ax]=sg
+        a1,a2=[i for i in range(3) if i!=ax]
+        for (u,v) in ((-1,-1),(1,-1),(1,1),(-1,1)):
+            p=np.zeros(3);p[ax]=.5*sg;p[a1]=.5*u;p[a2]=.5*v*sg;_P.append(p);_N.append(n)
+CP=np.array(_P,'f4'); CN=np.array(_N,'f4')
+_I=[]
+for f in range(6): b=f*4; _I+= [b,b+1,b+2,b,b+2,b+3]
+CI=np.array(_I,'u4')
+
+class Scene:
+    def __init__(s): s.c=[];s.s=[];s.col=[];s.em=[];s.R=[]; s.quads=[]; s.lights=[]
+    def box(s,c,sz,col,em=0.0,R=None,M=None):
+        c=np.array(c,'f4'); R0=np.eye(3,dtype='f4') if R is None else R
+        if M is not None: c=M[:3,:3]@c+M[:3,3]; R0=M[:3,:3]@R0
+        s.c.append(c); s.s.append(sz); s.col.append(col); s.em.append(em); s.R.append(R0)
+    def quad(s,c,right,up,w,h,img,em=1.0,M=None):
+        c=np.array(c,'f4'); right=np.array(right,'f4'); up=np.array(up,'f4')
+        if M is not None: c=M[:3,:3]@c+M[:3,3]; right=M[:3,:3]@right; up=M[:3,:3]@up
+        s.quads.append((c,right,up,w,h,img,em))
+    def light(s,pos,col,r): s.lights.append((pos,col,r))
+    def extend(s,o):
+        s.c+=o.c;s.s+=o.s;s.col+=o.col;s.em+=o.em;s.R+=o.R;s.quads+=o.quads;s.lights+=o.lights
+    def arrays(s):
+        N=len(s.c)
+        if N==0: return np.zeros((0,16),'f4'),np.zeros(0,'u4')
+        c=np.array(s.c,'f4'); sz=np.array(s.s,'f4'); col=np.array(s.col,'f4')/255; em=np.array(s.em,'f4'); R=np.array(s.R,'f4')
+        loc=CP[None]*sz[:,None,:]                       # (N,24,3)
+        pos=np.einsum('nij,nkj->nki',R,loc)+c[:,None,:]
+        nrm=np.einsum('nij,kj->nki',R,CN)
+        V=np.zeros((N,24,16),'f4')
+        V[...,0:3]=pos;V[...,3:6]=nrm;V[...,6:9]=col[:,None,:];V[...,9]=em[:,None];V[...,10:13]=loc;V[...,13:16]=(sz/2)[:,None,:]
+        idx=(CI[None]+(np.arange(N,dtype='u4')*24)[:,None]).reshape(-1)
+        return V.reshape(-1,16),idx
+
+VS="""#version 330
+uniform mat4 uVP; in vec3 in_pos,in_nrm,in_col,in_loc,in_half; in float in_em;
+out vec3 vPos,vNrm,vCol,vLoc,vHalf; out float vEm;
+void main(){vPos=in_pos;vNrm=in_nrm;vCol=in_col;vLoc=in_loc;vHalf=in_half;vEm=in_em;gl_Position=uVP*vec4(in_pos,1.);}"""
+FS="""#version 330
+uniform vec3 uSunDir,uSunCol,uSky,uGround,uFog,uEye; uniform float uFogD,uExp,uSpec;
+uniform vec3 uPLp[6],uPLc[6]; uniform float uPLr[6]; uniform int uPLn;
+uniform sampler2D uShadow; uniform mat4 uLVP; uniform int uShOn;
+in vec3 vPos,vNrm,vCol,vLoc,vHalf; in float vEm; out vec4 o;
+vec3 aces(vec3 c){return clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);}
+void main(){
+ vec3 N=normalize(vNrm); vec3 alb=pow(vCol,vec3(2.2));
+ vec3 d=vHalf-abs(vLoc); float mn=min(d.x,min(d.y,d.z)), mx=max(d.x,max(d.y,d.z)); float e=d.x+d.y+d.z-mn-mx;
+ float b=smoothstep(0.,.03,e); alb*=.80+.20*b;
+ float ao=mix(.55,1.,smoothstep(0.,.7,vPos.y)); ao*=mix(.8,1.,smoothstep(0.,.05,e)*0+b);
+ vec3 hemi=mix(uGround,uSky,N.y*.5+.5)*ao;
+ vec3 L=normalize(uSunDir); float nl=max(dot(N,L),0.);
+ float sh=1.;
+ if(uShOn==1){vec4 lp=uLVP*vec4(vPos+N*.02,1.); vec3 pc=lp.xyz/lp.w*.5+.5;
+  if(pc.x>0.&&pc.x<1.&&pc.y>0.&&pc.y<1.&&pc.z<1.){float s=0.; vec2 ts=1./vec2(textureSize(uShadow,0));
+   for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++){float dd=texture(uShadow,pc.xy+vec2(i,j)*ts*1.5).r; s+=(pc.z-.0015>dd)?0.:1.;} sh=s/9.;}}
+ vec3 col=alb*(hemi+uSunCol*nl*sh);
+ vec3 V=normalize(uEye-vPos); vec3 H=normalize(L+V); col+=uSunCol*pow(max(dot(N,H),0.),40.)*uSpec*sh*nl;
+ for(int i=0;i<uPLn;i++){vec3 dv=uPLp[i]-vPos; float dist=length(dv); float at=clamp(1.-dist/uPLr[i],0.,1.); at*=at;
+  float nd=max(dot(N,dv/dist),0.); col+=alb*uPLc[i]*nd*at*ao;}
+ col+=alb*vEm*3.;
+ float fd=1.-exp(-length(uEye-vPos)*uFogD); col=mix(col,pow(uFog,vec3(2.2)),fd);
+ col*=uExp; o=vec4(pow(aces(col),vec3(1./2.2)),1.);}"""
+QVS="""#version 330
+uniform mat4 uVP; in vec3 in_pos; in vec2 in_uv; out vec2 vUV; void main(){vUV=in_uv;gl_Position=uVP*vec4(in_pos,1.);}"""
+QFS="""#version 330
+uniform sampler2D uTex; uniform float uEm,uExp; in vec2 vUV; out vec4 o;
+vec3 aces(vec3 c){return clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);}
+void main(){vec4 t=texture(uTex,vUV); vec3 c=pow(t.rgb,vec3(2.2))*uEm*uExp; o=vec4(pow(aces(c),vec3(1./2.2)),1.);}"""
+
+class Renderer:
+    def __init__(s,W,H,sh=2048):
+        s.W,s.H=W,H
+        s.ctx=ctx=moderngl.create_standalone_context(backend='egl')
+        s.prog=ctx.program(vertex_shader=VS,fragment_shader=FS)
+        s.qprog=ctx.program(vertex_shader=QVS,fragment_shader=QFS)
+        s.col=ctx.texture((W,H),3,dtype='f1'); s.dep=ctx.depth_texture((W,H)); s.fbo=ctx.framebuffer([s.col],s.dep)
+        s.shd=ctx.depth_texture((sh,sh)); s.shd.compare_func=''; s.shd.filter=(moderngl.NEAREST,moderngl.NEAREST)
+        s.sfbo=ctx.framebuffer(depth_attachment=s.shd); s.sh=sh
+        s.shprog=ctx.program(vertex_shader="#version 330\nuniform mat4 uVP; in vec3 in_pos; void main(){gl_Position=uVP*vec4(in_pos,1.);}",fragment_shader="#version 330\nvoid main(){}")
+        s.near,s.far=.04,60.
+        s.texc={}
+    def _vao(s,sc):
+        V,I=sc.arrays()
+        if len(I)==0: return None,None,None
+        vbo=s.ctx.buffer(V.tobytes()); ibo=s.ctx.buffer(I.tobytes())
+        vao=s.ctx.vertex_array(s.prog,[(vbo,'3f 3f 3f 1f 3f 3f','in_pos','in_nrm','in_col','in_em','in_loc','in_half')],ibo)
+        # shadow vao uses only pos (stride 16 floats)
+        svao=s.ctx.vertex_array(s.shprog,[(vbo,'3f 13x4','in_pos')],ibo)
+        return vao,svao,(vbo,ibo)
+    def _tex(s,img):
+        k=id(img)
+        if k in s.texc: return s.texc[k]
+        im=np.ascontiguousarray(np.asarray(img.convert('RGBA'))[::-1])
+        t=s.ctx.texture(img.size,4,im.tobytes()); t.filter=(moderngl.LINEAR,moderngl.LINEAR); t.build_mipmaps(); t.filter=(moderngl.LINEAR_MIPMAP_LINEAR,moderngl.LINEAR)
+        s.texc[k]=(t,img); return s.texc[k]
+    def render(s,scenes,view,fov,env,static_cache=None):
+        """scenes: list of Scene (merged). env: dict of lighting params. returns rgb u8, linear depth"""
+        ctx=s.ctx; sc=Scene()
+        for x in scenes: sc.extend(x)
+        vao,svao,bufs=s._vao(sc)
+        P=persp(fov,s.W/s.H,s.near,s.far); VP=P@view
+        # shadow
+        sun=np.array(env['sun_dir'],'f4'); sun/=np.linalg.norm(sun)
+        ctr=np.array(env.get('sh_ctr',(0,1,0)),'f4'); rad=env.get('sh_rad',6.)
+        LV=lookat(ctr+sun*rad*2,ctr); LVP=ortho(rad,.1,rad*4)@LV
+        shon=1 if env.get('shadow',True) else 0
+        if shon and svao is not None:
+            s.sfbo.use(); ctx.clear(depth=1.); ctx.enable(moderngl.DEPTH_TEST); s.shprog['uVP'].write(LVP.T.tobytes()); svao.render()
+        s.fbo.use(); ctx.viewport=(0,0,s.W,s.H); ctx.clear(0,0,0,1,depth=1.); ctx.enable(moderngl.DEPTH_TEST)
+        p=s.prog; eye=np.linalg.inv(view)[:3,3]
+        def U(n,v):
+            if n in p: p[n].value=v
+        U('uEye',tuple(eye));U('uSunDir',tuple(sun));U('uSunCol',tuple(env['sun_col']));U('uSky',tuple(env['sky']));U('uGround',tuple(env['ground']))
+        U('uFog',tuple(env['fog']));U('uFogD',env.get('fog_d',.03));U('uExp',env.get('exp',1.));U('uSpec',env.get('spec',.12));U('uShOn',shon)
+        pls=sc.lights[:6]; n=len(pls)
+        pp=[(0,0,0)]*6;pc=[(0,0,0)]*6;pr=[1.]*6
+        for i,(a,b,c) in enumerate(pls): pp[i]=tuple(a);pc[i]=tuple(b);pr[i]=c
+        p['uPLp'].write(np.array(pp,'f4').tobytes());p['uPLc'].write(np.array(pc,'f4').tobytes());p['uPLr'].write(np.array(pr,'f4').tobytes());U('uPLn',n)
+        p['uVP'].write(VP.T.astype('f4').tobytes()); p['uLVP'].write(LVP.T.astype('f4').tobytes())
+        s.shd.use(0); p['uShadow'].value=0
+        if vao is not None: vao.render()
+        # quads
+        q=s.qprog; q['uVP'].write(VP.T.astype('f4').tobytes()); q['uExp'].value=env.get('exp',1.)
+        for (c,r,u,w,h,img,em) in sc.quads:
+            pts=np.array([c-r*w/2-u*h/2,c+r*w/2-u*h/2,c+r*w/2+u*h/2,c-r*w/2+u*h/2],'f4'); uv=np.array([[0,0],[1,0],[1,1],[0,1]],'f4')
+            vb=ctx.buffer(np.hstack([pts,uv]).tobytes()); ib=ctx.buffer(np.array([0,1,2,0,2,3],'u4').tobytes())
+            va=ctx.vertex_array(q,[(vb,'3f 2f','in_pos','in_uv')],ib)
+            t,_=s._tex(img); t.use(1); q['uTex'].value=1; q['uEm'].value=em; va.render(); va.release();vb.release();ib.release()
+        raw=np.frombuffer(s.col.read(),'u1').reshape(s.H,s.W,3)[::-1]
+        d=np.frombuffer(s.dep.read(),'f4').reshape(s.H,s.W)[::-1]
+        zn=d*2-1; z=2*s.near*s.far/(s.far+s.near-zn*(s.far-s.near))
+        if bufs:
+            for b in bufs: b.release()
+            vao.release(); svao.release()
+        return raw.copy(),z.astype('f4')
+
+# ---------- post ----------
+_vig={}
+def vignette(W,H,k=.55):
+    key=(W,H,k)
+    if key not in _vig:
+        y,x=np.mgrid[0:H,0:W].astype('f4'); x=(x/W-.5)*2*(W/H)**.0; y=(y/H-.5)*2
+        r=np.sqrt((x*.9)**2+(y*.62)**2); v=1-k*np.clip(r-.35,0,1)**1.6
+        _vig[key]=np.clip(v,0,1)[...,None].astype('f4')
+    return _vig[key]
+_noise=None
+def post(rgb,z,focus,aperture,bloom=.35,tint=(1,1,1),vig=.55,grain=.035,sky=None,frame=0,blur_all=0.,sat=1.,lift=0.):
+    H,W=z.shape; img=rgb.astype('f4')/255
+    if sky is not None:
+        m=(z>40)[...,None]; img=np.where(m,sky,img)
+    # DOF
+    coc=np.clip(np.abs(1/np.maximum(z,.05)-1/focus)*aperture,0,1)
+    if blur_all>0: coc=np.maximum(coc,blur_all)
+    if coc.max()>.02:
+        coc=cv2.GaussianBlur(coc,(0,0),3)
+        h2=cv2.resize(img,(W//2,H//2),interpolation=cv2.INTER_AREA); b1=cv2.resize(cv2.GaussianBlur(h2,(0,0),3.2),(W,H),interpolation=cv2.INTER_LINEAR)
+        q4=cv2.resize(img,(W//4,H//4),interpolation=cv2.INTER_AREA); b2=cv2.resize(cv2.GaussianBlur(q4,(0,0),5.5),(W,H),interpolation=cv2.INTER_LINEAR)
+        c=coc[...,None]; w1=np.clip(c*2,0,1); w2=np.clip(c*2-1,0,1)
+        img=img+(b1-img)*w1; img=img+(b2-img)*w2
+    # bloom
+    if bloom>0:
+        br=np.clip(img-.62,0,1)*2.6; q=cv2.resize(br,(W//4,H//4),interpolation=cv2.INTER_AREA)
+        g=cv2.resize(cv2.GaussianBlur(q,(0,0),7),(W,H),interpolation=cv2.INTER_LINEAR)+cv2.resize(cv2.GaussianBlur(q,(0,0),18),(W,H),interpolation=cv2.INTER_LINEAR)*.8
+        img=img+g*bloom
+    img=img*np.array(tint,'f4')
+    if sat!=1.: l=img.mean(2,keepdims=True); img=l+(img-l)*sat
+    img=img+lift
+    img=img*vignette(W,H,vig)
+    global _noise
+    if _noise is None or _noise[0].shape[:2]!=(H//2,W//2):
+        rs=np.random.RandomState(7); _noise=[rs.randn(H//2,W//2,1).astype('f4') for _ in range(6)]
+    n=cv2.resize(_noise[frame%6][...,0],(W,H),interpolation=cv2.INTER_NEAREST)[...,None]
+    img=img+n*grain
+    return np.clip(img*255,0,255).astype('u1')
+
+#!/bin/sh
+set -e
+mkdir -p fonts
+B=https://raw.githubusercontent.com/google/fonts/main/ofl
+curl -sL -o fonts/Lora-Variable.ttf "$B/lora/Lora%5Bwght%5D.ttf"
+curl -sL -o fonts/Lora-Italic-Variable.ttf "$B/lora/Lora-Italic%5Bwght%5D.ttf"
+curl -sL -o fonts/Poppins-Medium.ttf "$B/poppins/Poppins-Medium.ttf"
+curl -sL -o fonts/Poppins-Bold.ttf "$B/poppins/Poppins-Bold.ttf"
+cp /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf fonts/ 2>/dev/null || curl -sL -o fonts/DejaVuSansMono-Bold.ttf https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSansMono-Bold.ttf
+
+import os,subprocess,glob
+OUT=os.environ.get('OUT','out'); NAME=os.environ.get('NAME','final')
+fs=sorted(glob.glob(f'{OUT}/s[0-9][0-9].mp4'))
+open(f'{OUT}/list.txt','w').write(''.join(f"file '{os.path.abspath(f)}'\n" for f in fs))
+subprocess.run(['ffmpeg','-y','-loglevel','error','-f','concat','-safe','0','-i',f'{OUT}/list.txt','-c','copy',f'{OUT}/joined.mp4'],check=True)
+subprocess.run(['ffmpeg','-y','-loglevel','error','-i',f'{OUT}/joined.mp4','-i',f'{OUT}/audio.wav','-map','0:v','-map','1:a','-c:v','copy','-c:a','aac','-b:a','192k','-shortest',f'{OUT}/{NAME}.mp4'],check=True)
+print('ok',f'{OUT}/{NAME}.mp4')
+
+# oneday-engine
+
+Motor propio de video voxel 3D en primera persona para @oneday.inside (1080x1920, 30 fps, solo SFX).
+Render por software (ModernGL + Mesa llvmpipe, sin GPU), una escena por job en GitHub Actions.
+
+## Estructura
+- `e3.py` renderer (cajas biseladas, sombras, luces, quads emisivos, post: DOF/bloom/viñeta/grano)
+- `world.py` ambientes (bedroom, kitchen, park), personajes y manos
+- `render.py` tomas (`shot()`), HUD, subtítulos, overlays, render por escena
+- `audio.py` SFX procedurales  |  `join.py` une escenas + audio
+- `scripts/NN_nombre.json` un guion por video (datos, no código)
+- `.github/workflows/render.yml` render en paralelo (una escena = un job)
+
+## Usar
+Actions > render > Run workflow (campo `script`), o subir un JSON nuevo a `scripts/`.
+El MP4 final queda como artefacto del run (14 días).
+Local: `SCRIPT=scripts/01_type1_diabetes.json OUT=out python render.py render` ; `python audio.py` ; `python join.py`.
+Vista previa: `python render.py preview 0:3.7 3:2.0` (escena:segundo) -> out/prev.png
+
+import sys, os, subprocess, math, numpy as np, cv2
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from multiprocessing import Pool
+from world import *
+
+OW,OH=1080,1920; RW,RH=int(os.environ.get('RW',810)),int(os.environ.get('RH',1440))
+LORA='fonts/Lora-Variable.ttf'; LORAI='fonts/Lora-Italic-Variable.ttf'
+POP='fonts/Poppins-Medium.ttf'; POPB='fonts/Poppins-Bold.ttf'
+def F(p,s,var=None):
+    f=ImageFont.truetype(p,s)
+    if var:
+        try: f.set_variation_by_name(var)
+        except Exception: pass
+    return f
+RED=(255,96,76); GOLD=(250,200,90); GREEN=(110,225,150)
+import json
+SCRIPT=os.environ.get('SCRIPT','scripts/01_type1_diabetes.json'); OUT=os.environ.get('OUT','out')
+_sc=json.load(open(SCRIPT))['scenes']
+L=[(r['text'],r['env'],r['place'],r['time'],r['g0'],r['g1'],r['shot'],r['overlay'],r['npc']) for r in _sc]
+def dur(i):
+    n=len(L[i][0].replace('|',' ').split())
+    return 4.2 if i==0 else max(3.0,.6+n*.23+1.5)
+D=[dur(i) for i in range(len(L))]; FR=[int(round(d*30)) for d in D]
+TS=np.concatenate([[0],np.cumsum([f/30 for f in FR])]); TOTAL=TS[-1]
+
+# ---------- world cache ----------
+_W={}
+def world(key):
+    if key in _W: return _W[key]
+    if key=='bed_m': sc,env=bedroom(True); env['sun_col']=(1.0,.72,.42); env['exp']=.9; tint=(1.07,1.0,.92)
+    elif key=='bed_n': sc,env=bedroom(False); env['exp']=1.25; tint=(.9,.98,1.18)
+    elif key=='kit_m': sc,env=kitchen(False); env['exp']=.72; tint=(1.03,1.0,.95)
+    elif key=='kit_e': sc,env=kitchen(True); env['exp']=.78; tint=(1.08,.98,.88)
+    elif key=='park': sc,env=park(False); env['exp']=.7; env['sun_col']=(1.1,.95,.75); tint=(1.02,1.02,1.0)
+    else: sc,env=park(True); env['exp']=.62; env['sun_col']=(.8,.8,.9); tint=(.96,1.0,1.08)
+    _W[key]=(sc,env,tint); return _W[key]
+def sky_img(w,h,top=(100,150,225),bot=(228,238,248)):
+    t=np.linspace(0,1,h)[:,None,None]; a=np.array(top,'f4')/255; b=np.array(bot,'f4')/255
+    return np.broadcast_to(a*(1-t)+b*t,(h,w,3)).copy()
+
+def noise(t,f,ph=0): return math.sin(t*f+ph)+.5*math.sin(t*f*2.1+ph*1.7+1)+.25*math.sin(t*f*3.7+ph*2.3)
+def lerpv(a,b,u): return tuple(a[i]+(b[i]-a[i])*u for i in range(len(a)))
+
+# ---------- hands ----------
+def meter_obj(dyn,M,val,sub='mg/dL',warn=False):
+    dyn.box((0,0,0),(.095,.016,.17),(236,236,240),M=M); dyn.box((0,.002,.075),(.06,.018,.03),(70,90,140),M=M)
+    col=(255,95,75) if warn else (130,255,170); bg=(40,10,10) if warn else (8,28,18)
+    dyn.quad((0,.0095,-.02),(1,0,0),(0,0,-1),.08,.092,screen_tex(val,sub,bg=bg,fg=col,size=(220,254),fs=92),em=1.3,M=M)
+def rh(a=0,b=0,c=0): return rot(-a,b,c)
+def hands(dyn,Mc,pose,u,t,tr,skin,sleeve,val='118',warn=False):
+    sh=lambda a:(tr*(noise(t,17,a)),tr*(noise(t,19,a+3)),tr*.5*noise(t,15,a+6))
+    def H(M_local,**kw): hand(dyn,Mc@M_local,skin=skin,sleeve=sleeve,**kw)
+    b=.012*math.sin(t*1.7)     # breathing
+    if pose=='rest':
+        H(mat(rh(-.2,0,.15),(.1+sh(0)[0],-.26+b,-.5)),curl=.2); H(mat(rh(-.2,0,-.15),(-.11,-.27+b,-.5)),curl=.15,flip=-1)
+    elif pose=='reach':
+        q=ease(u); H(mat(rh(-.25+.2*q,-.2*q,.15),lerpv((.08,-.15,-.42),(.1,-.03,-.7),q)),curl=.2*(1-q)); H(mat(rh(-.25,0,-.15),(-.09,-.16+b,-.42)),curl=.15,flip=-1)
+    elif pose in('meter','meter_k','meter_p','meter_n'):
+        q=ease(u*3 if pose!='meter_p' else 1)
+        Mm=mat(rh(-1.0,0,0),(0,-.0-.14*(1-q),-.34)); H(mat(rh(-1.0,.1,-.12),(-.06,-.05-.14*(1-q),-.29)),curl=.5,flip=-1)
+        meter_obj(dyn,Mc@Mm@mat(None,(0,.012,.0)),val,warn=warn)
+        H(mat(rh(-.8,-.15,.2),(.11+.015*math.sin(t*3)*(1 if u>.5 else 0),-.12-.05*(1-q),-.3)),curl=.7)
+    elif pose=='pen':
+        q=ease((u-.2)*2.2);
+        H(mat(rh(-.3,-.5,.1),(.12-.08*q,-.2,-.3)),curl=.8)
+        dyn.box((0,0,0),(.026,.026,.16),(240,240,244),M=Mc@mat(rh(0,-1.0,0),(.1-.1*q,-.2,-.34))); dyn.box((0,0,-.1),(.01,.01,.04),(140,140,150),M=Mc@mat(rh(0,-1.0,0),(.1-.1*q,-.2,-.34)))
+        dyn.box((0,0,.09),(.03,.03,.05),(240,120,60),M=Mc@mat(rh(0,-1.0,0),(.1-.1*q,-.2,-.34)))
+        H(mat(rh(-.3,.2,-.1),(-.14,-.22,-.36)),curl=.2,flip=-1)
+    elif pose=='fork':
+        q=.5-.5*math.cos(t*2.0)
+        p=lerpv((.1,-.2,-.42),(.03,-.04,-.22),q)
+        H(mat(rh(-.7*q-.2,0,.1),p),curl=.8)
+        dyn.box((0,0,0),(.01,.01,.17),(210,210,216),M=Mc@mat(rh(-.7*q-.2,0,.1),(p[0],p[1]+.01,p[2]-.1))); dyn.box((0,0,-.1),(.024,.01,.04),(225,225,230),M=Mc@mat(rh(-.7*q-.2,0,.1),(p[0],p[1]+.01,p[2]-.1)))
+        dyn.box((0,.014,-.06),(.03,.02,.03),(240,200,90),M=Mc@mat(rh(-.7*q-.2,0,.1),(p[0],p[1]+.01,p[2]-.1)))
+        H(mat(rh(-.25,0,-.15),(-.09,-.2,-.4)),curl=.15,flip=-1)
+    elif pose=='juice':
+        q=ease(u*1.6)
+        p=lerpv((.08,-.15,-.45),(.02,-.02,-.2),q)
+        H(mat(rh(-.2-.5*q,0,.1),p),curl=.9)
+        dyn.box((.0,.03,-.04),(.06,.1,.045),(255,170,40),M=Mc@mat(rh(-.2-.5*q,0,.1),(p[0],p[1],p[2]))); dyn.box((.0,.04,-.04),(.056,.04,.046),(240,240,240),M=Mc@mat(rh(-.2-.5*q,0,.1),(p[0],p[1],p[2])))
+        dyn.box((.0,.09,-.05),(.006,.05,.006),(240,60,60),M=Mc@mat(rh(-.2-.5*q,0,.1),(p[0],p[1],p[2])))
+        H(mat(rh(-.25,0,-.15),(-.09,-.18+sh(2)[1],-.42)),curl=.15,flip=-1)
+    elif pose=='shake':
+        H(mat(rh(-.25,0,.15),(.08+sh(0)[0],-.15+sh(0)[1],-.42)),curl=.4); H(mat(rh(-.25,0,-.15),(-.09+sh(4)[0],-.16+sh(4)[1],-.42)),curl=.4,flip=-1)
+    elif pose=='slap':
+        q=ease(u*2.5); H(mat(rh(-.25+.3*q,-.3*q,.15),lerpv((.08,-.15,-.42),(.12,-.02,-.62),q)),curl=.1)
+
+# ---------- shot definitions ----------
+def cam(u,t,k0,k1,shake=0.,pw=1.0):
+    q=ease(u**pw if pw!=1 else u)
+    eye=np.array(lerpv(k0[0],k1[0],q),'f4'); yaw,pit,roll=[k0[i]+(k1[i]-k0[i])*q for i in (1,2,3)]
+    # breathing + gentle handheld
+    eye+=np.array([noise(t,1.1,0)*.004,noise(t,1.5,1)*.004+math.sin(t*1.7)*.003,noise(t,.9,2)*.004],'f4')
+    yaw+=noise(t,.7,3)*.006+shake*noise(t,9,1)*.02; pit+=noise(t,.8,5)*.005+shake*noise(t,11,2)*.02; roll+=noise(t,.6,4)*.004+shake*noise(t,7,3)*.03
+    return eye,yaw,pit,roll
+SK={'me':(206,150,114),'mom':(224,170,132),'friend':(150,100,72)}
+def shot(l,u,t):
+    """returns dict: env,eye,yaw,pit,roll,fov,pose,focus,ap,extra(list of (fn)),lid,vig,sat,shake,blur,val,warn"""
+    key=L[l][6]; env=L[l][1]; g=L[l][4]+(L[l][5]-L[l][4])*ease(u)
+    d=dict(env=env,fov=78,pose='rest',focus=1.2,ap=.35,lid=0.,vig=.62,sat=1.,shake=0.,blur=0.,val=str(int(round(g))),warn=g<70,npc=[],tr=0.,lift=0.)
+    BE=(.42,.98,2.05)
+    if key=='wake':
+        # eyes open: lid curve with two blinks
+        lid=1.0 if t<.35 else (1-ease((t-.35)/.5)); lid=max(lid, .5*math.exp(-((t-1.65)/.12)**2));
+        k=cam(u,t,(BE,0.1,.55,0),(BE,1.22,-.12,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['lid']=lid*(1 if t<2.4 else 0)
+        d['pose']='reach' if t>2.9 else 'rest'; d['pu']=(t-2.9)/1.2; d['focus']=1.4 if t>1 else .9
+        if t>2.9: d['focus']=.7
+    elif key=='nightstand':
+        k=cam(u,t,(BE,1.22,-.12,0),(BE,1.3,-.35,.02)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='rest'; d['focus']=.95
+    elif key=='meter':
+        k=cam(u,t,(BE,1.05,-.45,0),(BE,.7,-.55,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='meter'; d['pu']=u; d['focus']=.35; d['ap']=.5
+    elif key in('sit','sit2'):
+        a=(BE[0],1.05,1.95)
+        k=cam(u,t,((.35,1.05,1.75),.9,-.5,0),((.35,1.05,1.75),.75 if key=='sit' else .3,-.3,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='rest'; d['focus']=.55
+    elif key=='look':
+        k=cam(u,t,((.35,1.05,1.75),.3,-.25,0),((.35,1.05,1.75),-.7,-.05,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='rest'; d['focus']=2.5; d['ap']=.25
+    elif key=='pen':
+        k=cam(u,t,((0,1.28,.55),0.0,-.35,0),((0,1.28,.55),0.0,-1.05,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='pen'; d['pu']=u; d['focus']=.5; d['npc']=[('mom',(0,0,-1.6),0)]
+    elif key=='meter_k':
+        k=cam(u,t,((0,1.28,.55),.0,-.45,0),((0,1.28,.55),.0,-.62,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='meter_k'; d['pu']=u; d['focus']=.38; d['ap']=.5
+    elif key=='eat':
+        k=cam(u,t,((0,1.28,.55),.0,-.38,0),((0,1.28,.55),.0,-.3,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='fork'; d['focus']=.7; d['npc']=[('mom',(0,0,-1.6),0)]
+    elif key=='eat_e' or key=='eat_e2':
+        k=cam(u,t,((0,1.28,.55),.0,-.38,0),((0,1.28,.55),.0,-.28,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='fork'; d['focus']=.75 if key=='eat_e' else 1.8; d['npc']=[('mom',(0,0,-1.6),0)]
+    elif key=='bench':
+        k=cam(u,t,((-1.6,1.15,-2.0),-.3,-.12,0),((-1.6,1.15,-2.0),.2,-.35,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='fork'; d['focus']=.8
+        d['npc']=[('friend',(-1.6,0,-4.0),math.pi*.0)]
+    elif key=='walk_low':
+        z=-1.0-3.0*u; k=cam(u,t,((0,1.65+.035*math.sin(t*10),z),0,-.04,0),((0,1.65+.035*math.sin(t*10),z-.2),0,-.15,0.05),shake=.5); d.update(zip(('eye','yaw','pit','roll'),k))
+        d['pose']='rest'; d['focus']=6-3*u; d['ap']=.3+.6*u; d['vig']=.8+.7*u; d['blur']=.3*u; d['sat']=1-.35*u; d['tr']=.01*u
+    elif key=='shaky':
+        k=cam(u,t,((0,1.6,-4.0),0,-.25,.07),((0,1.55,-4.0),-.1,-.4,-.08),shake=1.4); d.update(zip(('eye','yaw','pit','roll'),k))
+        d['pose']='shake'; d['focus']=.5; d['ap']=.6; d['vig']=1.5; d['blur']=.35+.12*math.sin(t*2.6); d['sat']=.6; d['tr']=.014
+    elif key=='juice':
+        k=cam(u,t,((0,1.5,-4.0),0,-.12,0),((0,1.5,-4.0),0,-.05,0),shake=.3); d.update(zip(('eye','yaw','pit','roll'),k))
+        d['pose']='juice'; d['pu']=u; d['focus']=.6 if u<.5 else 1.6; d['vig']=1.2-.5*u; d['blur']=.2*(1-u); d['sat']=.75+.2*u; d['tr']=.006*(1-u)
+        d['npc']=[('friend',(.1,0,-5.0),math.pi)]
+    elif key=='meter_p':
+        k=cam(u,t,((0,1.5,-4.0),0,-.55,0),((0,1.5,-4.0),0,-.6,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='meter_p'; d['pu']=1.; d['focus']=.38; d['ap']=.5; d['vig']=.9; d['sat']=.9
+        d['val']='62' if u<.45 else '76'; d['warn']=u<.45
+    elif key=='meter_n':
+        k=cam(u,t,((.3,1.0,1.8),1.05,-.5,0),((.3,1.0,1.8),.9,-.6,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='meter_n'; d['pu']=1.; d['focus']=.38; d['ap']=.5
+    elif key in('ceil','ceil2','ceil3'):
+        k=cam(u,t,(BE,.2,.2+.2*u*0,0),(BE,.35,.9,0)); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='rest'; d['focus']=2.0; d['ap']=.3
+        eye=np.array(BE,'f4');
+    elif key=='alarm':
+        lid=0. ; ring=1 if t<2.2 else 0
+        k=cam(u,t,(BE,1.22,-.12,0),(BE,1.25,-.15,0),shake=ring*.6); d.update(zip(('eye','yaw','pit','roll'),k)); d['pose']='slap' if t>1.3 else 'rest'; d['pu']=(t-1.3)/1.2; d['focus']=.9
+        d['lid']=ease((t-3.0)/1.2) if t>3.0 else 0.
+    return d
+
+# ---------- overlays ----------
+def over(out,rgba,x,y):
+    h,w=rgba.shape[:2]; y0=max(0,y); y1=min(OH,y+h); x0=max(0,x); x1=min(OW,x+w)
+    if y1<=y0 or x1<=x0: return
+    c=rgba[y0-y:y1-y,x0-x:x1-x]; a=c[...,3:4].astype('f4')/255; reg=out[y0:y1,x0:x1].astype('f4')
+    out[y0:y1,x0:x1]=np.clip(reg*(1-a)+c[...,:3]*a,0,255).astype('u1')
+def shadowed(layer,blur=7,op=.7,off=(0,4)):
+    a=np.array(layer.split()[3]).astype('f4'); sh=cv2.GaussianBlur(a,(0,0),blur)*op
+    sh=np.roll(sh,off,(1,0)); base=np.zeros(layer.size[::-1]+(4,),'u1'); base[...,3]=np.clip(sh,0,255); b=Image.fromarray(base)
+    b.alpha_composite(layer); return np.array(b)
+_cap={}
+def caption(l,nwords):
+    k=(l,nwords)
+    if k in _cap: return _cap[k]
+    txt=L[l][0]; acc=RED
+    if l==0:
+        parts=txt.split('|'); lay=Image.new('RGBA',(OW,640),(0,0,0,0)); d=ImageDraw.Draw(lay)
+        d.text((OW/2,90),parts[0],font=F(LORA,58),fill=(255,255,255,255),anchor='mm')
+        big=parts[1].strip('*'); fb=F(LORA,128,'Bold')
+        while d.textlength(big,font=fb)>OW-90: fb=F(LORA,fb.size-6,'Bold')
+        d.text((OW/2,230),big,font=fb,fill=RED+(255,),anchor='mm'); d.text((OW/2,370),parts[2],font=F(LORAI,48,'Italic'),fill=(235,225,215,255),anchor='mm')
+        _cap[k]=(shadowed(lay),)+(0,1170); return _cap[k]
+    words=txt.split(); fr=F(LORA,66,'Medium'); fi=F(LORAI,70,'Medium Italic'); lay=Image.new('RGBA',(OW,420),(0,0,0,0)); d=ImageDraw.Draw(lay)
+    toks=[]; ac=False
+    for w in words:
+        a=False
+        if w.startswith('*'): ac=True
+        a=ac;
+        if w.endswith('*') or w.rstrip('.,:?!').endswith('*'): ac=False
+        toks.append((w.replace('*',''),a))
+    lines=[[]]; maxw=860
+    wd=lambda t,a:d.textlength(t+' ',font=fi if a else fr)
+    for i,(w,a) in enumerate(toks):
+        if sum(wd(x_,y_) for x_,y_,_ in lines[-1])+wd(w,a)>maxw and lines[-1]: lines.append([])
+        lines[-1].append((w,a,i))
+    y=40
+    for ln in lines:
+        tw=sum(wd(x,y_) for x,y_,_ in ln); x=OW/2-tw/2
+        for (w,a,i) in ln:
+            if i<nwords: d.text((x,y),w,font=fi if a else fr,fill=(acc if a else (255,255,255))+(255,),anchor='lm')
+            x+=wd(w,a)
+        y+=88
+    _cap[k]=(shadowed(lay),0,1230-(len(lines)-2)*0); return _cap[k]
+def hud(out,l,u,t):
+    txt,env,place,tm,g0,g1,key,ov,npc=L[l]; g=g0+(g1-g0)*ease(u); gi=int(round(g))
+    lay=Image.new('RGBA',(OW,620),(0,0,0,0)); d=ImageDraw.Draw(lay)
+    def sp(x,y,s,f,fill,anchor='mm',gap=3):
+        w=sum(d.textlength(c,font=f)+gap for c in s)-gap; xx=x-w/2 if anchor=='mm' else x
+        for c in s: d.text((xx,y),c,font=f,fill=fill,anchor='lm'); xx+=d.textlength(c,font=f)+gap
+    sp(OW/2,92,place,F(POP,23),(255,255,255,215)); d.text((OW/2,140),tm,font=F(POPB,46),fill=(255,255,255,255),anchor='mm')
+    col=RED if g<70 else ((250,170,60) if g>180 else (255,255,255)); sp(84,300,"BLOOD GLUCOSE",F(POP,23),(255,255,255,215),'l')
+    d.text((84,378),str(gi),font=F(POPB,116),fill=col+(255,),anchor='lm'); wd=d.textlength(str(gi),font=F(POPB,116)); d.text((84+wd+14,398),"mg/dL",font=F(POP,28),fill=(255,255,255,215),anchor='lm')
+    # bar: scale 40..300, in-range band 70..180
+    bx0,bx1,by=84,520,466; x=lambda v:bx0+(bx1-bx0)*(min(300,max(40,v))-40)/260
+    d.rectangle((bx0,by-2,bx1,by+2),fill=(255,255,255,70)); d.rectangle((x(70),by-4,x(180),by+4),fill=GREEN+(110,)); d.rectangle((x(g)-3,by-13,x(g)+3,by+13),fill=col+(255,))
+    note="steady" if 70<=g<=180 else ("low · act now" if g<70 else "high")
+    if key in('meter','meter_k','meter_p','meter_n'): note="reading from the meter"
+    if l==0: note="a normal day"
+    d.text((84,512),note,font=F(LORAI,26,'Italic'),fill=(255,255,255,200),anchor='lm')
+    arr=shadowed(lay,5,.6); over(out,arr,0,0)
+def inset(out,kind,u,t):
+    S=300; ss=2; im=Image.new('RGBA',(S*ss,S*ss),(0,0,0,0)); d=ImageDraw.Draw(im); c=S*ss/2
+    d.ellipse((4,4,S*ss-4,S*ss-4),fill=(28,18,22,235),outline=RED+(255,),width=7)
+    if kind=='inset_pancreas':
+        d.rounded_rectangle((c-190,c-45,c+170,c+35),30,fill=(240,170,140,255)); d.rounded_rectangle((c+110,c-90,c+190,c+55),20,fill=(240,170,140,255))
+        for i in range(7): xx=c-150+i*38; d.rectangle((xx,c-20,xx+22,c+4),fill=(250,214,90,255) if i%2 else (210,120,100,255))
+        d.line((c-150,c-130,c+150,c+130),fill=RED+(255,),width=14); d.text((c,c+170),"NO INSULIN",font=F(POPB,40),fill=RED+(255,),anchor='mm')
+    else:
+        for i in range(6): d.rectangle((c-170+i*60,c+10,c-130+i*60,c+50),fill=(250,214,90,255))
+        a=ease(u*1.4)
+        for i in range(6):
+            xx=c-150+i*56; yy=c-150+(c+10-(c-150)-42)*a*(.4+.1*(i%3))+(i%2)*10; d.rectangle((xx,yy,xx+30,yy+30),fill=(230,235,250,255),outline=(90,110,200,255),width=5)
+        d.text((c,c+170),"IMMUNE ATTACK",font=F(POPB,36),fill=RED+(255,),anchor='mm')
+    im=im.resize((S,S),Image.LANCZOS); sc=1+.04*math.sin(t*2)
+    over(out,np.array(im),690,520)
+def bars(out,kind,u,t):
+    lay=Image.new('RGBA',(OW,260),(0,0,0,0)); d=ImageDraw.Draw(lay)
+    if kind in('target1','target2'):
+        lo,hi=(80,130) if kind=='target1' else (0,180); x0,x1=90,850; X=lambda v:x0+(x1-x0)*min(300,max(0,v))/300
+        d.rounded_rectangle((x0,100,x1,128),14,fill=(255,255,255,60)); d.rounded_rectangle((X(lo) if lo else x0,100,X(hi),128),14,fill=GREEN+(235,))
+        for v in (0,70,130,180,300): d.text((X(v),160),str(v),font=F(POP,24),fill=(255,255,255,200),anchor='mm')
+        d.text((x0,50),("target before meals" if kind=='target1' else "target 2 hours after eating").upper(),font=F(POP,24),fill=(255,255,255,220),anchor='lm')
+    else:
+        x0,x1=90,850; w=(x1-x0)/24; p=ease(u*1.2)
+        for i in range(24): d.rounded_rectangle((x0+i*w+2,95,x0+(i+1)*w-2,135),6,fill=GREEN+(235,) if i<16.8*p else (255,255,255,70))
+        d.text((x0,50),"TIME IN RANGE",font=F(POP,24),fill=(255,255,255,220),anchor='lm'); d.text((x1,50),"about 70%" if kind=='bar70' else "16-17 h of 24",font=F(LORAI,34,'Italic'),fill=GREEN+(255,),anchor='rm')
+        d.text((x0,168),"24 hours",font=F(POP,22),fill=(255,255,255,170),anchor='lm')
+    over(out,shadowed(lay,5,.6),0,1500)
+def countbig(out,u,t):
+    lay=Image.new('RGBA',(OW,420),(0,0,0,0)); d=ImageDraw.Draw(lay); n=2.1*ease(u*1.6)
+    d.text((OW/2,120),f"{n:.1f} million",font=F(LORA,150,'Bold'),fill=GOLD+(255,),anchor='mm'); d.text((OW/2,250),"people in the US with type 1 (CDC)",font=F(LORAI,44,'Italic'),fill=(255,255,255,235),anchor='mm')
+    over(out,shadowed(lay,8,.75),0,560)
+def endnote(out):
+    lay=Image.new('RGBA',(OW,200),(0,0,0,0)); d=ImageDraw.Draw(lay)
+    d.text((OW/2,50),"Example day · educational, not medical advice",font=F(POP,28),fill=(255,255,255,235),anchor='mm'); d.text((OW/2,100),"Sources: CDC · NIDDK · ADA",font=F(POP,28),fill=(255,255,255,235),anchor='mm')
+    over(out,shadowed(lay,5,.7),0,1480)
+def bubble(out,text,x,y):
+    f=F(POP,34); im=Image.new('RGBA',(10,10)); w=int(ImageDraw.Draw(im).textlength(text,font=f))+60; h=84
+    lay=Image.new('RGBA',(w+10,h+30),(0,0,0,0)); d=ImageDraw.Draw(lay); d.rounded_rectangle((2,2,w,h),34,fill=(250,248,244,245)); d.polygon([(w//2-14,h-2),(w//2+14,h-2),(w//2,h+22)],fill=(250,248,244,245))
+    d.text((w//2,h//2+1),text,font=f,fill=(30,26,28,255),anchor='mm'); over(out,shadowed(lay,6,.5),int(x-w/2),int(y))
+
+# ---------- frame ----------
+_yy=np.linspace(0,1,OH)[:,None,None].astype('f4')
+GRAD=1-.62*np.clip((_yy-.5)/.28,0,1)**1.4-.0
+GRAD=np.minimum(GRAD,1)
+_R=None
+def frame(l,k):
+    global _R
+    if _R is None: _R=Renderer(RW,RH)
+    t=k/30; u=t/D[l]; s=shot(l,u,t); wsc,env,tint=world(s['env']); env=dict(env)
+    dyn=Scene(); skin=SK['me']; sleeve=(150,70,60) if s['env'].startswith('kit') else ((70,100,140) if 'bed' not in s['env'] else (200,200,205))
+    view,f=fps_view(s['eye'],s['yaw'],s['pit'],s['roll']); Mc=cam_world(view); eye=np.array(s['eye'],'f4')
+    # clock on nightstand
+    if s['env'].startswith('bed'):
+        tm=("6:45" ); dyn.quad((.936,.705,1.62),(0,0,1),(0,1,0),.18,.08,clock_tex(tm),em=1.25)
+        if s['env']=='bed_n': pass
+    # viewmodel light so hands read well
+    dyn.light(tuple(eye+f*.25+np.array([0,.25,0],'f4')),(.22,.17,.12) if s['env']!='bed_n' else (.14,.14,.22),1.3)
+    hands(dyn,Mc,s['pose'],s.get('pu',u),t,s['tr'],skin,sleeve,val=s['val'],warn=s['warn'])
+    # player torso for looking down
+    if s['pose'] in('pen','meter_k','fork') and s['env'].startswith('kit'):
+        dyn.box((0,.92,.75),(.5,.7,.24),sleeve)
+    for (who,pos,yaw) in s['npc']:
+        sk=SK[who]; sh=(200,80,70) if who=='mom' else (60,140,170); mouth=.7 if (L[l][8] and .6<t<2.6 and int(t*5)%2==0) else 0
+        person(dyn,(pos[0],pos[1],pos[2]),yaw,skin=sk,shirt=sh,pants=(60,60,90) if who=='friend' else (110,90,120),hair=(30,20,16),mouth=mouth,bob=.01*math.sin(t*2),hairstyle=1 if who=='mom' else 0)
+    if s['env']=='bed_m' and L[l][6] in('wake','nightstand','alarm','meter'): pass
+    rgb,z=_R.render([wsc,dyn],view,s['fov'],env)
+    sky=sky_img(RW,RH) if s['env'].startswith('park') else None
+    out=post(rgb,z,s['focus'],s['ap'],bloom=.45,tint=tint,vig=s['vig'],grain=.022,sky=sky,frame=k,blur_all=max(s['lid']*.9,s['blur']),sat=s['sat'])
+    if s['lid']>0: out=(out.astype('f4')*(1-.96*min(1,s['lid']))).astype('u1')
+    out=cv2.resize(out,(OW,OH),interpolation=cv2.INTER_CUBIC)
+    out=(out.astype('f4')*GRAD).astype('u1')
+    # transition: open eyes at scene start
+    if k<8 and l>0: out=(out.astype('f4')*(.35+.65*ease(k/8))).astype('u1')
+    # overlays
+    if l!=0 or t>.35: hud(out,l,u,t)
+    ov=L[l][7]
+    if ov and ov.startswith('inset') and t>.5: inset(out,ov,u,t)
+    if ov in('target1','target2','bar70','bar24'): bars(out,ov,u,t)
+    if ov=='count': countbig(out,u,t)
+    if ov=='end': endnote(out)
+    nw=len(L[l][0].replace('|',' ').split()); st=[.4+i*.2 for i in range(nw)] if l else [1.1,1.1,1.1,1.1,1.1,1.5,1.5,1.5,1.5,1.5,1.5,1.5]
+    if l==0:
+        if t>3.0*0+1.2: c,x,y=caption(0,nw); over(out,c,0,y) if True else None
+    else:
+        n=sum(1 for q in st if t>=q)
+        if n>0: c,x,y=caption(l,n); over(out,c,0,y)
+    if L[l][8] and 0.9<t<min(D[l]-.3,3.2): bubble(out,L[l][8],760,880)
+    return out
+def render_scene(l):
+    out=f'{OUT}/s{l:02d}.mp4'; tmp=f'{OUT}/tmp{l:02d}.mp4'
+    ff=subprocess.Popen(['ffmpeg','-y','-loglevel','error','-f','rawvideo','-pix_fmt','rgb24','-s',f'{OW}x{OH}','-r','30','-i','-','-c:v','libx264','-preset','veryfast','-crf','17','-pix_fmt','yuv420p','-movflags','+faststart',tmp],stdin=subprocess.PIPE)
+    for k in range(FR[l]): ff.stdin.write(frame(l,k).tobytes())
+    ff.stdin.close(); ff.wait()
+    if ff.returncode==0: os.replace(tmp,out)
+    return l
+if __name__=='__main__':
+    os.makedirs(OUT,exist_ok=True)
+    if sys.argv[1]=='preview':
+        pts=[tuple(map(float,a.split(':'))) for a in sys.argv[2:]]
+        ims=[Image.fromarray(frame(int(l),int(t*30))).resize((360,640)) for l,t in pts]
+        c=Image.new('RGB',(360*len(ims),640)); [c.paste(im,(i*360,0)) for i,im in enumerate(ims)]; c.save(f'{OUT}/prev.png'); print('total',TOTAL)
+    elif sys.argv[1]=='render':
+        ids=[int(x) for x in sys.argv[2:]] or range(len(L))
+        with Pool(max(1,min(2,os.cpu_count() or 1))) as p: print(p.map(render_scene,ids))
+
+numpy
+moderngl
+glcontext
+opencv-python-headless
+pillow
+soundfile
+
+import numpy as np, math, random
+from PIL import Image, ImageDraw, ImageFont
+from e3 import *
+
+FM='fonts/DejaVuSansMono-Bold.ttf'
+FP='fonts/Poppins-Bold.ttf'
+def font(p,s): return ImageFont.truetype(p,s)
+def fps_view(eye,yaw,pitch=0,roll=0):
+    f=np.array([math.sin(yaw)*math.cos(pitch),math.sin(pitch),-math.cos(yaw)*math.cos(pitch)],'f4')
+    up=np.array([0,1,0],'f4')
+    if roll:
+        # rotate up about f by roll (rodrigues)
+        k=f; c,s=math.cos(roll),math.sin(roll); up=up*c+np.cross(k,up)*s+k*np.dot(k,up)*(1-c)
+    return lookat(eye,np.array(eye,'f4')+f,up),f
+def cam_world(view): return np.linalg.inv(view).astype('f4')   # camera->world (camera looks down -Z, +X right, +Y up)
+
+def screen_tex(text,sub=None,bg=(12,30,20),fg=(120,255,160),size=(256,160),fs=96,small=None):
+    im=Image.new('RGBA',size,bg+(255,)); d=ImageDraw.Draw(im)
+    f=font(FM,fs); w=d.textlength(text,font=f); d.text(((size[0]-w)/2,size[1]*.12),text,font=f,fill=fg)
+    if sub: f2=font(FP,int(fs*.30)); w=d.textlength(sub,font=f2); d.text(((size[0]-w)/2,size[1]*.74),sub,font=f2,fill=fg)
+    return im
+def clock_tex(text,fg=(255,70,50)):
+    im=Image.new('RGBA',(256,112),(14,4,4,255)); d=ImageDraw.Draw(im); f=font(FM,92); w=d.textlength(text,font=f)
+    d.text(((256-w)/2,6),text,font=f,fill=fg); return im
+_plain={}
+def plain(col):
+    if col not in _plain: _plain[col]=Image.new('RGBA',(8,8),col+(255,))
+    return _plain[col]
+def poster(title,c1,c2,seed=0):
+    r=random.Random(seed); im=Image.new('RGBA',(200,280),c1+(255,)); d=ImageDraw.Draw(im)
+    d.ellipse((40,60,160,180),fill=c2+(255,)); d.rectangle((0,200,200,280),fill=tuple(int(x*.5) for x in c1)+(255,))
+    d.text((14,226),title,font=font(FP,26),fill=(255,240,220,255)); return im
+
+HAIR=(40,28,22); SKIN=(205,150,115)
+def hand(sc,M,skin=SKIN,curl=0.,thumb=0.,pen=False,sleeve=(70,90,150),flip=1):
+    """right-hand model in local space: palm centered at origin, fingers along -Z, forearm along +Z (toward elbow)."""
+    sc.box((0,0,0),(.085,.028,.09),skin,M=M)
+    for i,x in enumerate((-.032,-.011,.011,.032)):
+        L=(.075,.085,.08,.065)[i]; cu=curl
+        sc.box((x*flip,-.004-.02*cu,-.045-L/2*(1-.5*cu)),(.019,.021,L*(1-.35*cu)),skin,M=M,R=rx(-.9*cu*1.0))
+        if cu>.3: sc.box((x*flip,-.04*cu-.012,-.05-.02),(.019,.02,.04),skin,M=M)
+    sc.box((.05*flip,-.004,-.018-.02*thumb),(.022,.022,.07),skin,M=M,R=ry(.55*flip*(1-.6*thumb)))
+    sc.box((0,.004,.22),(.065,.055,.34),skin,M=M)
+    sc.box((0,.01,.46),(.085,.075,.34),sleeve,M=M)
+def room_walls(sc,x0,x1,z0,z1,h,wall,floor_a,floor_b,ceil=(238,232,222),holes=None):
+    w=.08
+    # floor boards
+    z=z0
+    i=0
+    while z<z1:
+        sc.box(((x0+x1)/2,-.02,z+.09),(x1-x0,.04,.18),floor_a if i%2==0 else floor_b); z+=.18; i+=1
+    sc.box(((x0+x1)/2,h+.02,(z0+z1)/2),(x1-x0,.04,z1-z0),ceil)
+    sc.box(((x0+x1)/2,h/2,z0-w/2),(x1-x0+.2,h,w),wall)                  # back (-z)
+    sc.box(((x0+x1)/2,h/2,z1+w/2),(x1-x0+.2,h,w),wall)                  # +z
+    sc.box((x0-w/2,h/2,(z0+z1)/2),(w,h,z1-z0),wall)                     # -x
+    if holes:
+        (hz0,hz1,hy0,hy1)=holes
+        sc.box((x1+w/2,hy0/2,(z0+z1)/2),(w,hy0,z1-z0),wall); sc.box((x1+w/2,(hy1+h)/2,(z0+z1)/2),(w,h-hy1,z1-z0),wall)
+        sc.box((x1+w/2,(hy0+hy1)/2,(z0+hz0)/2),(w,hy1-hy0,hz0-z0),wall); sc.box((x1+w/2,(hy0+hy1)/2,(hz1+z1)/2),(w,hy1-hy0,z1-hz1),wall)
+    else: sc.box((x1+w/2,h/2,(z0+z1)/2),(w,h,z1-z0),wall)                     # +x
+    bb=tuple(int(c*.92) for c in ceil)
+    for (c,s) in (((x0+.02,.06,(z0+z1)/2),(.04,.12,z1-z0)),((x1-.02,.06,(z0+z1)/2),(.04,.12,z1-z0)),(((x0+x1)/2,.06,z0+.02),(x1-x0,.12,.04)),(((x0+x1)/2,.06,z1-.02),(x1-x0,.12,.04))):
+        sc.box(c,s,bb)
+def window_x(sc,x,zc,yc,w,h,col=(255,244,214),frame=(240,236,228)):
+    sc.box((x-.03,yc,zc),(.02,h,w),col,em=1.4)
+    for (dy,dz,sy,sz) in ((h/2,0,.06,w+.1),(-h/2,0,.06,w+.1),(0,w/2,h+.06,.06),(0,-w/2,h+.06,.06),(0,0,h,.04),(0,0,.04,w)):
+        sc.box((x-.05,yc+dy,zc+dz),(.07,sy,sz),frame)
+
+def bedroom(morning=True):
+    sc=Scene(); x0,x1,z0,z1,h=-2.3,2.3,-2.6,2.6,2.7
+    wall=(214,178,142) if morning else (120,110,140)
+    room_walls(sc,x0,x1,z0,z1,h,wall,(128,84,52),(118,76,46),holes=(-.55,.95,.85,2.05))
+    # +x wall has window opening: draw window glow in front
+    window_x(sc,x1+.02,.2,1.45,1.5,1.2,col=(255,236,190) if morning else (60,80,150))
+    # curtains
+    for dz in (-.9,1.3): sc.box((x1-.12,1.4,.2+dz*.62),(.1,1.8,.4),(190,90,80) if morning else (90,70,110))
+    # bed (head at +z, player looks toward -z)
+    sc.box((0,.18,1.3),(1.5,.3,2.5),(110,70,45)); sc.box((0,.20,2.55),(1.6,1.1,.1),(100,62,40))
+    sc.box((0,.42,1.3),(1.42,.2,2.4),(196,184,168))
+    sc.box((0,.55,.55),(1.44,.14,1.5),(52,96,110)); sc.box((0,.63,.55),(1.46,.04,1.5),(60,110,124))
+    sc.box((0,.58,-.18),(1.44,.2,.16),(205,194,178))
+    for px in (-.38,.38): sc.box((px,.60,2.05),(.62,.14,.4),(222,214,202),R=rx(-.08))
+    # nightstand right of bed
+    sc.box((1.12,.3,1.7),(.5,.6,.5),(120,78,50)); sc.box((1.12,.62,1.7),(.54,.04,.54),(135,90,58))
+    sc.box((.87,.42,1.7),(.01,.01,.46),(60,40,28))
+    # lamp
+    sc.box((1.25,.8,1.85),(.07,.3,.07),(210,190,150)); sc.box((1.25,1.05,1.85),(.28,.22,.28),(255,222,160),em=.9 if not morning else .3)
+    sc.light((1.2,1.0,1.75),(1.0,.62,.3) if not morning else (.35,.22,.1),3.2)
+    # alarm clock (quad display)
+    sc.box((1.0,.69,1.62),(.12,.1,.2),(40,40,46))
+    # glucometer
+    sc.box((.98,.67,1.88),(.075,.02,.12),(235,235,240));
+    # water glass
+    sc.box((1.3,.7,1.55),(.07,.12,.07),(180,220,240))
+    # wardrobe on -x
+    sc.box((-1.95,1.2,1.0),(.6,2.4,1.5),(150,110,76)); sc.box((-1.64,1.2,.55),(.02,2.2,.02),(90,60,40)); sc.box((-1.64,1.2,1.45),(.02,2.2,.02),(90,60,40))
+    # desk at -z
+    sc.box((0,.72,-2.25),(1.7,.06,.7),(170,120,80));
+    for dx in (-.8,.8): sc.box((dx,.36,-2.25),(.06,.72,.6),(140,96,64))
+    sc.box((0,1.0,-2.4),(.7,.42,.04),(18,22,30)); sc.box((0,.84,-2.4),(.06,.2,.06),(50,50,56))
+    sc.quad((0,1.0,-2.375),(1,0,0),(0,1,0),.66,.38,screen_tex('',bg=(30,60,110),size=(256,150)),em=.9)
+    sc.box((.05,.76,-2.1),(.45,.015,.16),(30,32,38))
+    # shelf with books
+    sc.box((-1.0,1.7,-2.52),(1.2,.04,.22),(130,90,58))
+    r=random.Random(3); xx=-1.55
+    cols=[(190,60,60),(70,120,190),(230,190,80),(80,160,110),(170,90,170),(240,130,60)]
+    while xx<-.5: w=r.uniform(.04,.08); hh=r.uniform(.2,.32); sc.box((xx+w/2,1.72+hh/2,-2.5),(w,hh,.16),r.choice(cols)); xx+=w+.005
+    # posters
+    sc.quad((1.0,1.6,-2.54),(1,0,0),(0,1,0),.55,.75,poster('BEARS',(210,80,60),(240,190,90),1),em=.55)
+    sc.quad((1.6,1.55,-2.54),(1,0,0),(0,1,0),.45,.6,poster('MIDNIGHT',(50,60,120),(240,160,90),2),em=.5)
+    # rug
+    sc.box((0,.012,-.2),(2.2,.02,1.6),(180,80,70)); sc.box((0,.022,-.2),(1.9,.02,1.3),(220,170,100))
+    # plant
+    sc.box((1.85,.2,-2.2),(.3,.4,.3),(190,110,80)); sc.box((1.85,.65,-2.2),(.5,.5,.5),(70,150,80)); sc.box((1.85,.95,-2.2),(.32,.3,.32),(90,180,95))
+    # chair + clothes
+    sc.box((-1.2,.45,-1.9),(.45,.06,.45),(60,60,70)); sc.box((-1.2,.75,-2.1),(.45,.6,.05),(60,60,70))
+    # ceiling lamp
+    sc.box((0,2.55,0),(.02,.3,.02),(60,60,60)); sc.box((0,2.35,0),(.4,.14,.4),(250,240,220),em=.3)
+    env=dict(sun_dir=(1.0,.55,.25),sun_col=(2.4,1.7,1.0) if morning else (.18,.24,.5),sky=(.34,.26,.2) if morning else (.06,.07,.14),ground=(.12,.08,.06) if morning else (.03,.03,.06),
+             fog=(.2,.13,.1) if morning else (.03,.03,.07),fog_d=.02,exp=1.0 if morning else 1.15,sh_ctr=(0,1,0),sh_rad=4.2)
+    sc.light((0,2.3,0),(.5,.4,.28) if morning else (.1,.1,.2),6)
+    return sc,env
+
+# ---------------- people ----------------
+def person(sc,pos,yaw,skin=SKIN,shirt=(190,60,60),pants=(50,60,90),hair=HAIR,mouth=0.,arm_r=0.,arm_l=0.,bob=0.,look=0.,hairstyle=0,sleeve=None,cup=None):
+    M=mat(ry(yaw),(pos[0],pos[1]+bob,pos[2]))
+    sc.box((-.11,.4,0),(.17,.8,.2),pants,M=M); sc.box((.11,.4,0),(.17,.8,.2),pants,M=M)
+    sc.box((-.11,.05,.04),(.18,.1,.3),(40,34,32),M=M); sc.box((.11,.05,.04),(.18,.1,.3),(40,34,32),M=M)
+    sc.box((0,1.1,0),(.46,.6,.26),shirt,M=M)
+    for sx,ar in ((-1,arm_l),(1,arm_r)):
+        Ra=rx(-ar*1.5)
+        sc.box((sx*.31,1.12-.0,0),(.14,.58,.15),shirt if sleeve is None else sleeve,M=M@mat(Ra,(0,0,0))@mat(None,(0,0,0)),R=None) if False else None
+        # arm pivots at shoulder (sx*.31,1.38,0): hanging down along -y
+        P=M@mat(Ra,(sx*.31,1.38,0))
+        sc.box((0,-.22,0),(.14,.44,.15),shirt,M=P); sc.box((0,-.5,0),(.12,.16,.13),skin,M=P)
+    H=M@mat(ry(look),(0,1.62,0))
+    sc.box((0,0,0),(.34,.34,.32),skin,M=H)
+    sc.box((0,.17,-.0),(.36,.08,.34),hair,M=H); sc.box((0,.04,-.17),(.36,.3,.04),hair,M=H) if hairstyle==1 else None
+    for ex in (-.075,.075):
+        sc.box((ex,.03,.162),(.07,.06,.01),(250,250,250),M=H); sc.box((ex,.03,.168),(.035,.05,.01),(30,24,22),M=H)
+        sc.box((ex,.09,.164),(.08,.018,.01),(40,28,22),M=H)
+    sc.box((0,-.02,.17),(.04,.06,.03),tuple(int(c*.92) for c in skin),M=H)
+    sc.box((0,-.1,.165),(.1,.012+.05*mouth,.01),(120,50,50) if mouth>.1 else (150,70,60),M=H)
+    return M
+
+# ---------------- kitchen ----------------
+def kitchen(evening=False):
+    sc=Scene(); x0,x1,z0,z1,h=-2.2,2.2,-2.4,2.4,2.7
+    wall=(226,205,170) if not evening else (200,150,120)
+    room_walls(sc,x0,x1,z0,z1,h,wall,(205,190,160),(190,172,140),holes=(-.5,.9,.9,2.0) if not evening else None)
+    window_x(sc,x1+.02,.2,1.45,1.4,1.1,col=(255,240,200) if not evening else (200,110,70))
+    # counters along -z wall
+    sc.box((0,.45,z0+.35),(3.2,.9,.62),(176,120,80)); sc.box((0,.92,z0+.35),(3.3,.05,.66),(236,232,224))
+    for xx in (-1.2,-.4,.4,1.2): sc.box((xx,.45,z0+.04),(.7,.78,.02),(150,96,62))
+    sc.box((0,1.95,z0+.2),(3.2,.7,.34),(176,120,80))
+    for xx in (-1.2,-.4,.4,1.2): sc.box((xx,1.95,z0+.025),(.7,.62,.02),(150,96,62))
+    sc.box((-.2,.96,z0+.38),(.55,.04,.4),(120,130,140)); sc.box((-.2,.97,z0+.38),(.4,.02,.28),(60,64,70))   # sink
+    sc.box((1.0,.96,z0+.35),(.5,.04,.5),(40,40,44))  # stove
+    for dx in (-.12,.12):
+        for dz in (-.12,.12): sc.box((1.0+dx,.99,z0+.35+dz),(.14,.015,.14),(200,70,50),em=.2)
+    sc.box((-1.9,.95,z0+.5),(.7,1.9,.7),(226,226,232)); sc.box((-1.9,1.3,z0+.14),(.02,1.0,.02),(130,130,136))
+    sc.box((.2,1.02,z0+.28),(.14,.18,.14),(200,90,80)); sc.box((-.7,1.0,z0+.3),(.3,.06,.3),(230,200,120))
+    # table (player sits at +z side facing -z... we place table in front of camera)
+    tz=-.3
+    sc.box((0,.74,tz),(1.5,.06,.9),(190,140,96))
+    for dx in (-.68,.68):
+        for dz in (-.38,.38): sc.box((dx,.36,tz+dz),(.07,.72,.07),(150,104,68))
+    # plates & food
+    sc.box((0,.78,tz+.22),(.3,.02,.3),(250,246,240)); sc.box((.0,.8,tz+.22),(.2,.03,.18),(240,200,90))
+    sc.box((.4,.78,tz+.15),(.1,.12,.1),(180,220,240)); sc.box((-.4,.8,tz+.2),(.24,.05,.2),(230,170,90))
+    sc.box((0,.78,tz-.22),(.3,.02,.3),(250,246,240))
+    # chair opposite
+    sc.box((0,.5,tz-.75),(.5,.06,.5),(120,84,58)); sc.box((0,.82,tz-1.0),(.5,.7,.05),(120,84,58))
+    # pendant lamp
+    sc.box((0,2.35,tz),(.02,.7,.02),(40,40,40)); sc.box((0,2.0,tz),(.46,.2,.46),(250,210,140),em=.8)
+    sc.light((0,1.9,tz),(1.0,.72,.4) if not evening else (1.2,.6,.28),4.2)
+    sc.quad((-.2,1.5,z0+.02),(1,0,0),(0,1,0),.5,.5,clock_tex('9:30',(40,40,40)).convert('RGBA'),em=.0) if False else None
+    # fruit bowl, calendar
+    sc.quad((1.5,1.55,z0+.02),(1,0,0),(0,1,0),.4,.52,poster('JUNE',(230,226,214),(200,90,80),4),em=.45)
+    env=dict(sun_dir=(1,.55,.2),sun_col=(1.6,1.1,.6) if not evening else (1.3,.55,.25),sky=(.3,.24,.2) if not evening else (.22,.14,.12),ground=(.1,.08,.06),
+             fog=(.2,.14,.1),fog_d=.02,exp=.85 if not evening else .9,sh_ctr=(0,1,0),sh_rad=4.0)
+    return sc,env
+
+# ---------------- park ----------------
+def park(low=False):
+    sc=Scene(); r=random.Random(11)
+    sc.box((0,-.3,0),(80,.6,80),(104,150,70))
+    sc.box((0,-.005,0),(2.0,.02,60),(176,150,112))
+    for i in range(70):
+        x=r.choice([-1,1])*r.uniform(1.6,9); z=r.uniform(-24,6)
+        if abs(x)<1.7: continue
+        hgt=r.uniform(2.2,3.6); sc.box((x,hgt/2,z),(.32,hgt,.32),(110,76,50))
+        for j in range(4):
+            w=r.uniform(1.3,2.4)*(1-j*.18); sc.box((x+r.uniform(-.2,.2),hgt+j*.7-.1,z+r.uniform(-.2,.2)),(w,.8,w),(r.randint(60,95),r.randint(135,170),r.randint(60,85)))
+    # bench left
+    sc.box((-1.8,.45,-3.0),(.5,.06,1.6),(150,100,66)); sc.box((-2.05,.8,-3.0),(.06,.7,1.6),(150,100,66))
+    for z in (-3.7,-2.3): sc.box((-1.8,.22,z),(.46,.44,.08),(60,60,66))
+    sc.box((2.4,.5,-8),(.5,1.0,.5),(110,110,120)); sc.box((2.4,1.1,-8),(.3,.3,.3),(255,240,180),em=1.)
+    env=dict(sun_dir=(-.5,.8,.3),sun_col=(1.7,1.4,1.0) if not low else (1.0,1.0,1.1),sky=(.5,.62,.8),ground=(.2,.24,.14),fog=(.7,.78,.88),fog_d=.035,exp=.95,sh_ctr=(0,1,-4),sh_rad=9.)
+    return sc,env
