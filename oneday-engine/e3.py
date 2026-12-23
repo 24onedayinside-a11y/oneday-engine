@@ -101,7 +101,7 @@ void main(){vec4 t=texture(uTex,vUV); vec3 c=pow(t.rgb,vec3(2.2))*uEm*uExp; o=ve
 class Renderer:
     def __init__(s,W,H,sh=2048):
         s.W,s.H=W,H
-        s.ctx=ctx=moderngl.create_standalone_context(backend='egl')
+        import os as _os; _bk=_os.environ.get('GL_BACKEND','egl'); s.ctx=ctx=moderngl.create_standalone_context(backend=_bk) if _bk!='auto' else moderngl.create_standalone_context()
         s.prog=ctx.program(vertex_shader=VS,fragment_shader=FS)
         s.qprog=ctx.program(vertex_shader=QVS,fragment_shader=QFS)
         s.col=ctx.texture((W,H),3,dtype='f1'); s.dep=ctx.depth_texture((W,H)); s.fbo=ctx.framebuffer([s.col],s.dep)

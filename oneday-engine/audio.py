@@ -1,5 +1,5 @@
 import numpy as np, soundfile as sf
-from render import L,TS,D,TOTAL,OUT
+from render import L,TS,D,TOTAL,OUT,SC
 SR=44100; rng=np.random.default_rng(2); N=int((TOTAL+1)*SR); mix=np.zeros(N)
 def tt(d): return np.arange(int(d*SR))/SR
 def add(t,x,g=1.0):
@@ -39,6 +39,18 @@ for l in range(len(L)):
     t0=TS[l]; text=L[l][0].replace("|"," ")
     add(max(0,t0-.05),whoosh(),.35 if l else .0)
     for i in range(len(text.split())): add(t0+.4+i*.2,pop(1700,.04),.05)
+    if any('sfx' in r for r in SC):
+        for nm,off in SC[l].get('sfx',[]):
+            ts=t0+off
+            if nm=='alarm4':
+                for k in range(4): add(ts+k*.42,tone(990,.16,.01,.06,(1,.2)),.10)
+            elif nm=='ding':
+                for k in range(2): add(ts+k*.35,tone(1760,.12,.005,.05),.09)
+            elif nm=='shift':
+                t=tt(1.2); add(ts,np.sin(2*np.pi*np.cumsum(300+500*t/1.2)/SR)*np.sin(np.pi*t/1.2)**2,.05)
+            elif nm=='chime':
+                for k,f in enumerate((523.3,659.3,784,1046.5)): add(ts+k*.16,tone(f,.6,.01,.5,(1,.3)),.07)
+        continue
     if l in(0,21):
         for k in range(4): add(t0+.15+k*.42,tone(990,.16,.01,.06,(1,.2)),.10)
     if l in(2,13,17):
