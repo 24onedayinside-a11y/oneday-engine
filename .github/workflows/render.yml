@@ -1,0 +1,73 @@
+name: render
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Path to the video script JSON"
+        default: "scripts/01_type1_diabetes.json"
+  push:
+    paths: ["scripts/**.json"]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.n.outputs.ids }}
+      script: ${{ steps.n.outputs.script }}
+      name: ${{ steps.n.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - id: n
+        run: |
+          S="${{ github.event.inputs.script }}"
+          if [ -z "$S" ]; then S=$(git diff --name-only HEAD~1 HEAD -- 'scripts/*.json' | head -1); fi
+          [ -z "$S" ] && S="scripts/01_type1_diabetes.json"
+          echo "script=$S" >> $GITHUB_OUTPUT
+          echo "name=$(basename $S .json)" >> $GITHUB_OUTPUT
+          echo "ids=$(python3 -c "import json,sys;print(json.dumps(list(range(len(json.load(open('$S'))['scenes'])))))")" >> $GITHUB_OUTPUT
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scene: ${{ fromJson(needs.plan.outputs.ids) }}
+    env:
+      SCRIPT: ${{ needs.plan.outputs.script }}
+      OUT: out
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libopengl0
+      - run: pip install -r requirements.txt
+      - run: sh fetch_fonts.sh
+      - run: python render.py render ${{ matrix.scene }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene-${{ matrix.scene }}
+          path: out/s*.mp4
+          retention-days: 2
+  final:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    env:
+      SCRIPT: ${{ needs.plan.outputs.script }}
+      OUT: out
+      NAME: ${{ needs.plan.outputs.name }}
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libopengl0
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with: { pattern: "scene-*", path: out, merge-multiple: true }
+      - run: python audio.py && python join.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.name }}
+          path: out/${{ needs.plan.outputs.name }}.mp4
+          retention-days: 14
