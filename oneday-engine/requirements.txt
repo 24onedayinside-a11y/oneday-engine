@@ -1,0 +1,6 @@
+numpy
+moderngl
+glcontext
+opencv-python-headless
+pillow
+soundfile

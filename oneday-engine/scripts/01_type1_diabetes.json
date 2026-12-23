@@ -1,0 +1,248 @@
+{
+ "id": "01",
+ "title": "type1_diabetes",
+ "scenes": [
+  {
+   "text": "POV: you wake up with|*TYPE 1 DIABETES*|a normal day, from the inside",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:45 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "wake",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "Today, *one number* runs your whole day.",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:45 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "nightstand",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "First check: a *meter* or a sensor.",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:46 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "meter",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "Your body makes little or *no insulin*.",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:50 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "sit",
+   "overlay": "inset_pancreas",
+   "npc": null
+  },
+  {
+   "text": "Your immune system *destroyed* the cells that make it.",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:50 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "sit2",
+   "overlay": "inset_immune",
+   "npc": null
+  },
+  {
+   "text": "And no: diet and lifestyle *didn't cause this*.",
+   "env": "bed_m",
+   "place": "MONDAY · YOUR BED",
+   "time": "6:52 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "look",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "Breakfast, then *insulin* by shot or pump.",
+   "env": "kit_m",
+   "place": "MONDAY · KITCHEN",
+   "time": "7:30 AM",
+   "g0": 105,
+   "g1": 140,
+   "shot": "pen",
+   "overlay": null,
+   "npc": "Don't forget your insulin!"
+  },
+  {
+   "text": "Before meals, the usual target is *80 to 130* mg/dL.",
+   "env": "kit_m",
+   "place": "MONDAY · KITCHEN",
+   "time": "7:30 AM",
+   "g0": 105,
+   "g1": 105,
+   "shot": "meter_k",
+   "overlay": "target1",
+   "npc": null
+  },
+  {
+   "text": "Two hours after a meal starts, aim for *under 180*.",
+   "env": "kit_m",
+   "place": "MONDAY · KITCHEN",
+   "time": "9:30 AM",
+   "g0": 165,
+   "g1": 150,
+   "shot": "eat",
+   "overlay": "target2",
+   "npc": null
+  },
+  {
+   "text": "Lunch: *check, dose, eat.*",
+   "env": "park",
+   "place": "MONDAY · THE PARK",
+   "time": "12:30 PM",
+   "g0": 118,
+   "g1": 125,
+   "shot": "bench",
+   "overlay": null,
+   "npc": "Lunch time!"
+  },
+  {
+   "text": "The number drops *below 70*.",
+   "env": "park_low",
+   "place": "MONDAY · THE PARK",
+   "time": "3:00 PM",
+   "g0": 95,
+   "g1": 62,
+   "shot": "walk_low",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "*Shaking. Sweating.* A racing heart. Confusion.",
+   "env": "park_low",
+   "place": "MONDAY · THE PARK",
+   "time": "3:05 PM",
+   "g0": 62,
+   "g1": 60,
+   "shot": "shaky",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "The fix: *15 grams* of fast carbs, then wait 15 minutes.",
+   "env": "park_low",
+   "place": "MONDAY · THE PARK",
+   "time": "3:10 PM",
+   "g0": 60,
+   "g1": 62,
+   "shot": "juice",
+   "overlay": null,
+   "npc": "Here, drink this."
+  },
+  {
+   "text": "Check again. *Still under 70?* Repeat.",
+   "env": "park_low",
+   "place": "MONDAY · THE PARK",
+   "time": "3:25 PM",
+   "g0": 62,
+   "g1": 76,
+   "shot": "meter_p",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "Dinner. *Back in range.*",
+   "env": "kit_e",
+   "place": "MONDAY · KITCHEN",
+   "time": "6:00 PM",
+   "g0": 112,
+   "g1": 112,
+   "shot": "eat_e",
+   "overlay": null,
+   "npc": "Proud of you."
+  },
+  {
+   "text": "Most people aim to stay in range about *70%* of the day.",
+   "env": "kit_e",
+   "place": "MONDAY · KITCHEN",
+   "time": "6:30 PM",
+   "g0": 112,
+   "g1": 112,
+   "shot": "eat_e2",
+   "overlay": "bar70",
+   "npc": null
+  },
+  {
+   "text": "That's roughly *16 to 17 hours* out of 24.",
+   "env": "kit_e",
+   "place": "MONDAY · KITCHEN",
+   "time": "7:00 PM",
+   "g0": 112,
+   "g1": 112,
+   "shot": "eat_e2",
+   "overlay": "bar24",
+   "npc": null
+  },
+  {
+   "text": "One last check *before bed*.",
+   "env": "bed_n",
+   "place": "MONDAY · YOUR BED",
+   "time": "11:00 PM",
+   "g0": 124,
+   "g1": 124,
+   "shot": "meter_n",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "About *2.1 million* people in the US live with type 1.",
+   "env": "bed_n",
+   "place": "MONDAY · YOUR BED",
+   "time": "11:05 PM",
+   "g0": 124,
+   "g1": 124,
+   "shot": "ceil",
+   "overlay": "count",
+   "npc": null
+  },
+  {
+   "text": "It can start at *any age*.",
+   "env": "bed_n",
+   "place": "MONDAY · YOUR BED",
+   "time": "11:10 PM",
+   "g0": 124,
+   "g1": 124,
+   "shot": "ceil2",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "It can't be prevented yet, but it *can be treated*.",
+   "env": "bed_n",
+   "place": "MONDAY · YOUR BED",
+   "time": "11:15 PM",
+   "g0": 124,
+   "g1": 124,
+   "shot": "ceil3",
+   "overlay": null,
+   "npc": null
+  },
+  {
+   "text": "6:45 AM. The alarm rings. *Day 2 begins.*",
+   "env": "bed_m",
+   "place": "TUESDAY · YOUR BED",
+   "time": "6:45 AM",
+   "g0": 118,
+   "g1": 118,
+   "shot": "alarm",
+   "overlay": "end",
+   "npc": null
+  }
+ ]
+}
